@@ -762,6 +762,15 @@ TOGGLES = {
 }
 
 
+async def send_section_sticker(message: Message, key: str) -> None:
+    sticker = get_setting(f"sticker_{key}", "")
+    if sticker:
+        try:
+            await message.answer_sticker(sticker)
+        except Exception as exc:
+            log.warning("sticker %s failed: %s", key, exc)
+
+
 def off_buttons() -> set:
     return set(filter(None, get_setting("off_buttons", "").split(",")))
 
@@ -1542,6 +1551,10 @@ async def admin_order_action(call: CallbackQuery, bot: Bot) -> None:
     if not get_order(code) or not move_order(code, old, new):
         await call.answer("این سفارش قبلاً بررسی شده است.", show_alert=True)
         return
+    if action == "ok" and await deliver_design(bot, code):
+        await call.message.edit_text(admin_text(get_order(code)))
+        await call.answer("لینک تحویل داده شد")
+        return
     order = get_order(code)
     user = get_user(order["user_id"])
     topup = order["kind"] == "topup"
@@ -1596,8 +1609,9 @@ async def pay_wallet(call: CallbackQuery, bot: Bot) -> None:
     await call.message.answer(
         "✅ خرید شما ثبت شد، لطفاً تا پایان واریز محصول صبر کنید.\n"
         f"🔖 کد سفارش: {code}")
-    await notify_admins(bot, code)
-    await after_order(bot, code)
+    if not await deliver_design(bot, code):
+        await notify_admins(bot, code)
+        await after_order(bot, code)
     await call.answer()
 
 
@@ -2142,13 +2156,21 @@ async def account_verify1(call: CallbackQuery, state: FSMContext) -> None:
     await call.message.answer(
         "📱 احراز هویت سطح ۱\n\n"
         "برای فعال‌سازی سطح ۱، شماره موبایل خودتون رو با دکمه زیر به "
-        "اشتراک بگذارید:")
+        "اشتراک بگذارید:",
+        reply_markup=ReplyKeyboardMarkup(
+            keyboard=[[kbtn("📱 ارسال شماره موبایل", style=STYLE_SUCCESS,
+                            request_contact=True)],
+                      [kbtn("انصراف", style=STYLE_DANGER)]],
+            resize_keyboard=True, one_time_keyboard=True))
     await state.set_state(AccountFlow.phone)
     await call.answer()
 
 
 @router.message(AccountFlow.phone, F.contact)
 async def account_phone_shared(message: Message, state: FSMContext) -> None:
+    if message.contact.user_id != message.from_user.id:
+        await message.answer("⚠️ فقط با دکمه زیر شماره خودتان را بفرستید.")
+        return
     await state.clear()
     # Mark level 1 locally; the shared number itself is never stored.
     with closing(db()) as conn:
@@ -2162,9 +2184,13 @@ async def account_phone_shared(message: Message, state: FSMContext) -> None:
 
 
 @router.message(AccountFlow.phone)
-async def account_phone_text(message: Message, state: FSMContext) -> None:
-    await message.answer("⚠️ لطفاً شماره را فقط با دکمه اشتراک‌گذاری "
-                         "شماره ارسال کنید.")
+async def account_phone_other(message: Message, state: FSMContext) -> None:
+    text = message.text or ""
+    if text == "انصراف" or text in MAIN_MENU_BUTTONS:
+        await state.clear()
+        await message.answer("لغو شد.", reply_markup=kb_main_reply())
+        return
+    await message.answer("لطفاً دکمه «📱 ارسال شماره موبایل» را بزنید.")
 
 
 @router.callback_query(F.data == "account:cards")
@@ -2356,6 +2382,8 @@ async def support_cancel(call: CallbackQuery, state: FSMContext) -> None:
 class ShopFlow(StatesGroup):
     recipient = State()
     miu_card = State()
+    info = State()
+    link = State()
     new_price = State()
     name = State()
     price = State()
@@ -2407,6 +2435,7 @@ async def shop_section(call: CallbackQuery, state: FSMContext) -> None:
         await call.answer("این بخش فعلاً غیرفعال است.", show_alert=True)
         return
     await state.clear()
+    await send_section_sticker(call.message, key)
     await openers[key](call.message)
     await call.answer()
 
@@ -2422,7 +2451,15 @@ async def shop_pick(call: CallbackQuery, state: FSMContext) -> None:
         if not c or c["locked"]:
             await call.answer("این بخش قفل است.", show_alert=True)
             return
-        await begin(call.message, state, c, p["name"], p["price"])
+        if c["flow"] == "design":
+            await call.message.answer(
+                f"{escape(p['info'] or p['name'])}\n\n"
+                f"💰 قیمت: {fmt(p['price'])} تومان",
+                reply_markup=ikb([[btn("🛒 خرید",
+                                       callback_data=f"px:buy:{p['id']}",
+                                       style=STYLE_SUCCESS)]]))
+        else:
+            await begin(call.message, state, c, p["name"], p["price"])
         await call.answer()
         return
     await state.set_state(ShopFlow.recipient)
@@ -2596,6 +2633,74 @@ async def admin_item_toggle(call: CallbackQuery) -> None:
     await call.answer()
 
 
+def is_design(cat: str) -> bool:
+    if not (cat.startswith("c") and cat[1:].isdigit()):
+        return False
+    c = pcat(cat[1:])
+    return bool(c) and c["flow"] == "design"
+
+
+@router.message(ShopFlow.info, F.text)
+async def product_info(message: Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        return
+    await state.update_data(info=message.text)
+    await state.set_state(ShopFlow.link)
+    await message.answer(
+        "لینک ورود به کانال را بفرستید (فقط بعد از تایید پرداخت "
+        "به خریدار داده می‌شود):")
+
+
+@router.message(ShopFlow.link, F.text)
+async def product_link(message: Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        return
+    link = message.text.strip()
+    if not link.startswith(("https://t.me/", "http://t.me/", "@")):
+        await message.answer("⚠️ لینک باید با https://t.me/ یا @ شروع شود.")
+        return
+    d = await state.get_data()
+    await state.clear()
+    with closing(db()) as conn:
+        if d.get("edit_id"):
+            conn.execute("UPDATE products SET info=?, link=? WHERE id=?",
+                         (d["info"], link, d["edit_id"]))
+        else:
+            conn.execute(
+                "INSERT INTO products(name,price,color,cat,info,link) "
+                "VALUES(?,?,?,?,?,?)",
+                (d["name"], d["price"], d["color"], d["cat"], d["info"],
+                 link))
+        conn.commit()
+    await message.answer("✅ ذخیره شد.", reply_markup=kb_admin_home())
+
+
+async def deliver_design(bot: Bot, code: str) -> bool:
+    """اگر سفارش چنل دیزاینی باشد لینک را تحویل می‌دهد."""
+    with closing(db()) as conn:
+        row = conn.execute("SELECT link FROM order_link WHERE code=?",
+                           (code,)).fetchone()
+    if not row or not move_order(code, ("approved",), "delivered"):
+        return False
+    order = get_order(code)
+    user = get_user(order["user_id"])
+    if user and user.get("referrer_id"):
+        commission = int(order["price"]
+                         * setting_int("referral_percent", 2) / 100)
+        if commission > 0:
+            change_balance(user["referrer_id"], commission)
+    try:
+        await bot.send_message(
+            order["user_id"],
+            f"✅ پرداخت تایید شد.\n🔗 لینک ورود به کانال:\n"
+            f"{escape(row['link'])}\n🔖 کد سفارش: {code}")
+    except Exception as exc:
+        log.warning("send link failed: %s", exc)
+        await admins_send(bot, f"⚠️ لینک سفارش {code} به خریدار نرسید.")
+    await post_report(bot, order)
+    return True
+
+
 def kb_admin_products():
     rows = []
     for p in all_products():
@@ -2679,6 +2784,12 @@ async def admin_product(call: CallbackQuery, state: FSMContext) -> None:
             reply_markup=kb_admin_products())
     elif action == "color":
         await state.update_data(color=arg)
+        if is_design((await state.get_data()).get("cat", "")):
+            await state.set_state(ShopFlow.info)
+            await call.message.answer(
+                "متنی که با زدن این دکمه نمایش داده شود را بفرستید:")
+            await call.answer()
+            return
         await call.message.answer(
             "فلوی پرداخت این محصول؟",
             reply_markup=ikb([
@@ -2772,6 +2883,9 @@ async def route_main_menu(message: Message, state: FSMContext,
         await message.answer("⛔ این بخش فعلاً غیرفعال است.",
                              reply_markup=kb_main_reply())
         return
+    for key, label in TOGGLES.items():
+        if label == text:
+            await send_section_sticker(message, key)
     if text == BTN_STARS:
         await open_stars(message)
     elif text == BTN_GIFT:
@@ -2842,6 +2956,8 @@ def kb_admin_home():
         [btn("💰 قیمت‌ها", callback_data="price:list",
              style=STYLE_SUCCESS)],
         [btn("🔌 روشن/خاموش محصولات", callback_data="itm:menu",
+             style=STYLE_PRIMARY)],
+        [btn("🎟 استیکر بخش‌ها", callback_data="pxa:stickers",
              style=STYLE_PRIMARY)],
         [btn("📂 دسته‌ها", callback_data="pxa:cats", style=STYLE_SUCCESS),
          btn("📥 صندوق سفارش", callback_data="pxa:box",
@@ -3197,7 +3313,8 @@ MAIN_MENU_BUTTONS = type(MAIN_MENU_BUTTONS)(
     list(MAIN_MENU_BUTTONS) + [BTN_PRICES, BTN_OFFERS, BTN_NFT_REQ, BTN_RULES])
 
 FLOWS = {"simple": "📝 فرم ساده", "simple_id": "🆔 ساده + آیدی گیرنده",
-         "gift": "🎁 گیفت", "miu": "🐱 میو پوینت"}
+         "gift": "🎁 گیفت", "miu": "🐱 میو پوینت",
+         "design": "🎨 چنل دیزاینی"}
 MIU_MIN = 3_000_000
 DEFAULT_RULES = """📜 قوانین سفارش
 
@@ -3225,6 +3342,7 @@ class PX(StatesGroup):
     reply_admin = State()
     wallet = State()
     rules = State()
+    section_sticker = State()
 
 
 def init_px() -> None:
@@ -3235,6 +3353,8 @@ def init_px() -> None:
                 flow TEXT NOT NULL, text TEXT DEFAULT '',
                 channel TEXT DEFAULT '', sticker TEXT DEFAULT '',
                 locked INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS order_link(
+                code TEXT PRIMARY KEY, link TEXT);
             CREATE TABLE IF NOT EXISTS raffle_winners(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
                 at INTEGER);
@@ -3242,6 +3362,18 @@ def init_px() -> None:
                 code TEXT PRIMARY KEY, cat INTEGER);
         """)
         conn.commit()
+    with closing(db()) as conn:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)")}
+        for col in ("info", "link"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE products ADD COLUMN {col} TEXT "
+                             "NOT NULL DEFAULT ''")
+        conn.commit()
+    if not get_setting("miu_seeded", ""):
+        if not any(c["flow"] == "miu" for c in pcats()):
+            run("INSERT INTO pcats(name,flow) VALUES(?,?)",
+                "🐱 میو پوینت", "miu")
+        set_setting("miu_seeded", "1")
     for c in pcats():
         CATS[f"c{c['id']}"] = c["name"]
 
@@ -3296,9 +3428,6 @@ async def after_order(bot: Bot, code: str) -> None:
         if cat["channel"]:
             await bot.send_message(cat["channel"], admin_text(order),
                                    reply_markup=kb_admin_order(order))
-        if cat["sticker"]:
-            await bot.send_sticker(order["user_id"], cat["sticker"],
-                                   reply_markup=kb_main_reply())
     except Exception as exc:
         log.warning("channel/sticker failed: %s", exc)
 
@@ -3312,6 +3441,11 @@ async def px_open(call: CallbackQuery, state: FSMContext) -> None:
         return
     await state.clear()
     rows = cat_rows(f"c{c['id']}")
+    if c["sticker"]:
+        try:
+            await call.message.answer_sticker(c["sticker"])
+        except Exception as exc:
+            log.warning("category sticker failed: %s", exc)
     await call.message.answer(
         escape(c["text"] or c["name"]),
         reply_markup=ikb(rows) if rows else None)
@@ -3434,6 +3568,21 @@ async def px_buyer_card(message: Message, state: FSMContext, bot: Bot) -> None:
             f"کارت: {text[:30]}", code)
     if c["flow"] == "miu":
         run("UPDATE orders SET miu=1 WHERE code=?", code)
+
+
+@px.callback_query(F.data.startswith("px:buy:"))
+async def px_buy(call: CallbackQuery, state: FSMContext) -> None:
+    p = get_product(int(call.data.split(":")[2]))
+    if (not p or not p["active"] or not p["link"] or button_off(BTN_SHOP)
+            or pcat(p["cat"][1:])["locked"]):
+        await call.answer("این محصول فعلاً موجود نیست.", show_alert=True)
+        return
+    await state.clear()
+    code = await show_invoice(call.message, call.from_user.id, "custom",
+                              p["name"], "🎨 چنل دیزاینی", 1, p["price"], "")
+    run("INSERT OR REPLACE INTO order_link VALUES(?,?)", code, p["link"])
+    run("INSERT OR REPLACE INTO order_cat VALUES(?,?)", code, int(p["cat"][1:]))
+    await call.answer()
 
 
 # ---------- دکمه‌های منو ----------
@@ -3576,6 +3725,8 @@ async def px_admin(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
         await msg.answer("تنظیمات دسته:", reply_markup=ikb(
             [[btn("➕ افزودن محصول به این دسته",
                   callback_data=f"prod:addin:c{arg}", style=STYLE_SUCCESS)]]
+            + [[btn("🎨 متن و لینک دکمه‌ها (دیزاینی)",
+                    callback_data=f"pxa:dlist:{arg}", style=STYLE_PRIMARY)]]
             + [[btn(t, callback_data=f"pxa:{a}:{arg}", style=STYLE_PRIMARY)]
              for t, a in items] + [back_row()]))
     elif act in ("text", "channel", "sticker", "name"):
@@ -3601,6 +3752,29 @@ async def px_admin(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
         run("DELETE FROM products WHERE cat=?", f"c{arg}")
         CATS.pop(f"c{arg}", None)
         await msg.answer("🗑 دسته و محصولاتش حذف شد.")
+    elif act == "dlist":
+        rows = [[btn(p["name"], callback_data=f"pxa:dedit:{p['id']}",
+                     style=STYLE_PRIMARY)]
+                for p in all_products() if p["cat"] == f"c{arg}"]
+        await msg.answer("کدام دکمه؟" if rows else "محصولی نیست.",
+                         reply_markup=ikb(rows + [back_row()]))
+    elif act == "dedit":
+        await state.set_state(ShopFlow.info)
+        await state.update_data(edit_id=int(arg))
+        await msg.answer("متن جدید این دکمه را بفرستید:")
+    elif act == "stickers":
+        rows = [[btn(("✅ " if get_setting(f"sticker_{k}", "") else "") + label,
+                     callback_data=f"pxa:stk:{k}", style=STYLE_PRIMARY)]
+                for k, label in TOGGLES.items()]
+        rows += [[btn(("✅ " if c["sticker"] else "") + c["name"],
+                      callback_data=f"pxa:sticker:{c['id']}",
+                      style=STYLE_SUCCESS)] for c in pcats()]
+        await msg.answer("🎟 استیکر کدام بخش؟",
+                         reply_markup=ikb(rows + [back_row()]))
+    elif act == "stk":
+        await state.set_state(PX.section_sticker)
+        await state.update_data(section=arg)
+        await msg.answer("خود استیکر را بفرستید (برای حذف: ندارم):")
     elif act == "box":
         rows = q("SELECT code,title FROM orders WHERE status IN "
                  "('checking','approved') ORDER BY id DESC LIMIT 30")
@@ -3702,6 +3876,21 @@ async def px_cat_value(message: Message, state: FSMContext, bot: Bot) -> None:
     await message.answer(
         "✅ ذخیره شد. محصول و قیمت را از «محصولات» اضافه کنید."
         if new else "✅ ذخیره شد.", reply_markup=kb_admin_home())
+
+
+@px.message(PX.section_sticker, F.text | F.sticker)
+async def px_section_sticker(message: Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        return
+    if not message.sticker and (message.text or "").strip() != "ندارم":
+        await state.clear()
+        await message.answer("لغو شد.", reply_markup=kb_admin_home())
+        return
+    key = (await state.get_data())["section"]
+    set_setting(f"sticker_{key}",
+                message.sticker.file_id if message.sticker else "")
+    await state.clear()
+    await message.answer("✅ ذخیره شد.", reply_markup=kb_admin_home())
 
 
 @px.message(PX.wallet, F.text)
