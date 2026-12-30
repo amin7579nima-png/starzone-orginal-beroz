@@ -51,7 +51,7 @@ def flat(markup, kind="inline"):
 check("custom_emoji_ids_empty", B.CUSTOM_EMOJI_IDS == {})
 
 # --- Main reply keyboard -----------------------------------------------------
-check("main_rows_6", len(styles_of(B.kb_main_reply(), "reply")) == 8)
+check("main_rows_5", len(styles_of(B.kb_main_reply(), "reply")) == 5)
 
 # --- Gate ---------------------------------------------------------------------
 B.set_setting("gate_channels", "@a,@b")

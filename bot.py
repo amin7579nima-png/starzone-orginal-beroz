@@ -185,7 +185,29 @@ def kbtn(text, *, style=None, emoji_key=None, web_app=None,
     raise last_exc
 
 
+def off_items() -> set:
+    return set(filter(None, get_setting("off_items", "").split(",")))
+
+
+def item_key(data: str) -> str:
+    """کلید محصولِ پشت یک دکمه خرید (مطابق کلیدهای price_items)."""
+    parts = (data or "").split(":")
+    head = ":".join(parts[:2])
+    if data == "stars:custom":
+        return "per"
+    prefix = {"stars:pack": "s", "gift:open": "g", "premium:plan": "m",
+              "boost:plan": "b"}.get(head)
+    if prefix:
+        return prefix + parts[-1]
+    return {"ton:method:wallet": "tw", "ton:method:direct": "td"}.get(data, "")
+
+
 def ikb(rows):
+    off = off_items()
+    if off:
+        rows = [[b for b in r if item_key(b.callback_data) not in off]
+                for r in rows]
+        rows = [r for r in rows if r]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -311,6 +333,7 @@ DEFAULT_SETTINGS = {
     "boost_prices": "{}",
     # Card-to-card payment
     "card_number": "",
+    "report_channel": "",
     "card_holder": "",
     # Referral
     "referral_percent": "2",
@@ -400,6 +423,12 @@ def init_db() -> None:
                          "NOT NULL DEFAULT 0")
             conn.execute("ALTER TABLE orders ADD COLUMN miu_card TEXT "
                          "NOT NULL DEFAULT ''")
+        ocols = {r["name"] for r in
+                 conn.execute("PRAGMA table_info(orders)")}
+        for col in ("gift_text", "gift_hidden"):
+            if col not in ocols:
+                conn.execute(f"ALTER TABLE orders ADD COLUMN {col} TEXT "
+                             "NOT NULL DEFAULT ''")
         for k, v in DEFAULT_SETTINGS.items():
             conn.execute(
                 "INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)",
@@ -745,9 +774,6 @@ def button_off(text: str) -> bool:
 def kb_main_reply():
     off = off_buttons()
     layout = [
-        [("stars", STYLE_SUCCESS), ("gift", STYLE_SUCCESS)],
-        [("premium", STYLE_PRIMARY), ("ton", STYLE_PRIMARY)],
-        [("boost", STYLE_SUCCESS)],
         [("shop", STYLE_PRIMARY)],
         [("account", STYLE_SUCCESS), ("orders", STYLE_SUCCESS)],
         [("earn", STYLE_SUCCESS), ("support", STYLE_SUCCESS)],
@@ -1009,16 +1035,13 @@ def kb_orders():
 
 
 def kb_earn(user_id: int, bot_username: str = ""):
-    from aiogram.types import WebAppInfo
     link = f"https://t.me/{bot_username}?start=ref_{user_id}" if bot_username \
         else f"ref_{user_id}"
     return ikb([
         [btn("🔗 لینک دعوت من", callback_data="earn:link",
              style=STYLE_PRIMARY)],
-        [btn("👥 زیرمجموعه‌های من", web_app=WebAppInfo(
-            url=get_setting("referrals_webapp_url",
-                            "https://starzone.example/referrals")),
-            style=STYLE_SUCCESS)],
+        [btn("👥 زیرمجموعه‌های من", callback_data="earn:mine",
+             style=STYLE_SUCCESS)],
         [btn("💸 برداشت کمیسیون", callback_data="earn:withdraw",
              style=STYLE_SUCCESS)],
         [btn("🏠 منوی اصلی", callback_data="nav:main", style=STYLE_DANGER)],
@@ -1152,8 +1175,17 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
                 referrer_id = None
         except ValueError:
             referrer_id = None
+    is_new = get_user(message.from_user.id) is None
+    if referrer_id and not get_user(referrer_id):
+        referrer_id = None
     user = ensure_user(message.from_user.id, message.from_user.username or "",
                        message.from_user.full_name or "", referrer_id)
+    if is_new and referrer_id:
+        try:
+            await bot.send_message(
+                referrer_id, "🎉 یک نفر با لینک دعوت شما وارد ربات شد.")
+        except Exception as exc:
+            log.warning("referral notify failed: %s", exc)
     if user["banned"]:
         await message.answer("⛔ حساب شما مسدود شده است.")
         return
@@ -1335,15 +1367,73 @@ def move_order(code: str, old: tuple, new: str) -> bool:
     return cur.rowcount == 1
 
 
+def set_gift(code: str, text: str, hidden: bool) -> None:
+    with closing(db()) as conn:
+        conn.execute("UPDATE orders SET gift_text=?, gift_hidden=? "
+                     "WHERE code=?",
+                     (text, "فعال" if hidden else "غیرفعال", code))
+        conn.commit()
+
+
+def jalali(ts: float) -> str:
+    t = time.gmtime(ts + 12600)  # تهران
+    gy, gm, gd = t.tm_year, t.tm_mon, t.tm_mday
+    days_before = (0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334)
+    gy2 = gy + 1 if gm > 2 else gy
+    days = (355666 + 365 * gy + (gy2 + 3) // 4 - (gy2 + 99) // 100
+            + (gy2 + 399) // 400 + gd + days_before[gm - 1])
+    jy = -1595 + 33 * (days // 12053)
+    days %= 12053
+    jy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
+    if days < 186:
+        jm, jd = 1 + days // 31, 1 + days % 31
+    else:
+        jm, jd = 7 + (days - 186) // 30, 1 + (days - 186) % 30
+    return (f"{jy}/{jm:02d}/{jd:02d} "
+            f"{t.tm_hour}:{t.tm_min:02d}:{t.tm_sec:02d}")
+
+
+async def post_report(bot: Bot, order: dict) -> None:
+    channel = get_setting("report_channel", "").strip()
+    if not channel or order["kind"] == "topup":
+        return
+    uid = str(order["user_id"])
+    paid = (order["price"] if order["paid_by"] == "wallet"
+            else order["pay_amount"] or order["price"])
+    try:
+        me = await bot.get_me()
+        await bot.send_message(
+            channel,
+            "🛍 گزارش #خرید موفق\n━━━━━━━━━━━━━━\n"
+            f"🔢 شماره سفارش: #{order['code']}\n"
+            f"👤 خریدار: {uid[:2]}******{uid[-2:]}\n"
+            f"🛒 سفارش: {escape(order['title'])}\n"
+            f"💰 مبلغ پرداخت‌شده: {fmt(paid)} تومان\n\n"
+            f"⏳ {jalali(time.time())}\n\n🎁 @{me.username}",
+            reply_markup=ikb([[InlineKeyboardButton(
+                text="🛒 بزن بریم خرید",
+                url=f"https://t.me/{me.username}")]]))
+    except Exception as exc:
+        log.warning("report channel failed: %s", exc)
+
+
 def admin_text(order: dict) -> str:
     method = {"wallet": "کیف پول", "crypto": "TON"}.get(order["paid_by"],
                                                        "کارت به کارت")
     amount = order["pay_amount"] or order["price"]
     miu = (f"🪪 کارت میویی: {escape(order['miu_card'])}\n"
            if order["miu_card"] else "")
+    gift = (f"💬 متن گیفت: {escape(order['gift_text'] or 'ندارد')}\n"
+            f"🕶 هاید پروفایل: {order['gift_hidden']}\n"
+            if order["gift_hidden"] else "")
     return (miu + f"🔔 سفارش {order['code']}\n\n"
             f"👤 کاربر: {order['user_id']}\n"
             f"📦 محصول: {escape(order['title'])}\n"
+            f"{gift}"
             f"🎯 گیرنده: {escape(order['recipient'] or '—')}\n"
             f"💰 مبلغ: {fmt(amount)} تومان ({method})\n"
             f"📊 وضعیت: {STATUS_FA[order['status']]}")
@@ -1474,6 +1564,9 @@ async def admin_order_action(call: CallbackQuery, bot: Bot) -> None:
         if order["paid_by"] == "wallet":
             change_balance(order["user_id"], order["price"])
             text += "\n👛 مبلغ به کیف پول شما برگشت."
+    wallet = order["paid_by"] == "wallet"
+    if action == ("done" if wallet else "ok"):
+        await post_report(bot, order)
     try:
         await bot.send_message(order["user_id"], f"{text}\n🔖 کد سفارش: {code}")
     except Exception as exc:
@@ -1632,10 +1725,12 @@ async def gift_recipient_self(call: CallbackQuery, state: FSMContext) -> None:
     uname = call.from_user.username
     recipient = f"@{uname}" if uname else str(call.from_user.id)
     vis = "مشخص" if data.get("gift_vis") == "named" else "ناشناس"
-    await show_invoice(call.message, call.from_user.id, "gift",
+    code = await show_invoice(call.message, call.from_user.id, "gift",
                        f"ارسال گیفت {gift[1]}",
                        f"👤 گیرنده: {recipient}\n🙂 حالت ارسال: {vis}",
                        gift[2], gift[3], recipient)
+    set_gift(code, data.get("sender_message", ""),
+             data.get("gift_vis") != "named")
     await call.answer()
 
 
@@ -1650,10 +1745,12 @@ async def gift_recipient_text(message: Message, state: FSMContext) -> None:
     await state.clear()
     gift = GIFT_BY_KEY[data["gift_key"]]
     vis = "مشخص" if data.get("gift_vis") == "named" else "ناشناس"
-    await show_invoice(message, message.from_user.id, "gift",
+    code = await show_invoice(message, message.from_user.id, "gift",
                        f"ارسال گیفت {gift[1]}",
                        f"👤 گیرنده: {recipient}\n🙂 حالت ارسال: {vis}",
                        gift[2], gift[3], recipient)
+    set_gift(code, data.get("sender_message", ""),
+             data.get("gift_vis") != "named")
 
 
 # ---------------------------------------------------------------------------
@@ -2134,6 +2231,18 @@ async def earn_link(call: CallbackQuery, bot: Bot) -> None:
     await call.answer()
 
 
+@router.callback_query(F.data == "earn:mine")
+async def earn_mine(call: CallbackQuery) -> None:
+    with closing(db()) as conn:
+        n = conn.execute("SELECT COUNT(*) FROM users WHERE referrer_id=?",
+                         (call.from_user.id,)).fetchone()[0]
+    await call.message.answer(
+        f"👥 تعداد زیرمجموعه‌های شما: {n} نفر\n"
+        f"💰 کمیسیون: {setting_int('referral_percent', 2)}٪ از هر خرید "
+        "تکمیل‌شده آن‌ها")
+    await call.answer()
+
+
 @router.callback_query(F.data == "earn:withdraw")
 async def earn_withdraw(call: CallbackQuery) -> None:
     # Commission lands directly in the wallet balance in this replica,
@@ -2273,12 +2382,33 @@ async def open_shop(message: Message) -> None:
     rows = [[btn(f"{p['name']} — {fmt(p['price'])} تومان",
                  callback_data=f"shop:{p['id']}", style=p["color"])]
             for p in all_products(True) if p["cat"] == "shop"]
-    rows = cat_buttons() + rows
+    off = off_buttons()
+    sections = [btn(TOGGLES[k], callback_data=f"sec:{k}", style=st)
+                for k, st in (("stars", STYLE_SUCCESS),
+                              ("gift", STYLE_SUCCESS),
+                              ("premium", STYLE_PRIMARY),
+                              ("ton", STYLE_PRIMARY),
+                              ("boost", STYLE_SUCCESS)) if k not in off]
+    rows = ([sections[i:i + 2] for i in range(0, len(sections), 2)]
+            + cat_buttons() + rows)
     if not rows:
         await message.answer("فعلاً محصولی موجود نیست.")
         return
     await message.answer("🛍 محصول موردنظر را انتخاب کنید:",
                          reply_markup=ikb(rows))
+
+
+@router.callback_query(F.data.startswith("sec:"))
+async def shop_section(call: CallbackQuery, state: FSMContext) -> None:
+    key = call.data.split(":")[1]
+    openers = {"stars": open_stars, "gift": open_gifts,
+               "premium": open_premium, "ton": open_ton, "boost": open_boost}
+    if key not in openers or key in off_buttons() or button_off(BTN_SHOP):
+        await call.answer("این بخش فعلاً غیرفعال است.", show_alert=True)
+        return
+    await state.clear()
+    await openers[key](call.message)
+    await call.answer()
 
 
 @router.callback_query(F.data.startswith("shop:"))
@@ -2422,6 +2552,50 @@ async def admin_price(call: CallbackQuery, state: FSMContext) -> None:
     await call.answer()
 
 
+def kb_admin_items():
+    off = off_items()
+    active = {f"p{p['id']}": p["active"] for p in all_products()}
+    rows = []
+    for key, label, _ in price_items():
+        on = active[key] if key in active else key not in off
+        if key == "miu":
+            continue
+        if key[0] == "b":  # کلید پلن‌ها در چند مدت تکرار نمی‌شود
+            label = label.strip()
+        rows.append([btn(f"{'✅' if on else '⛔'} {label}",
+                         callback_data=f"itm:{key}",
+                         style=STYLE_SUCCESS if on else STYLE_DANGER)])
+    rows.append([btn("🔙 بازگشت", callback_data="admin:home",
+                     style=STYLE_DANGER)])
+    return ikb(rows)
+
+
+@router.callback_query(F.data.startswith("itm:"))
+async def admin_item_toggle(call: CallbackQuery) -> None:
+    if not is_admin(call.from_user.id):
+        await call.answer("⛔", show_alert=True)
+        return
+    key = call.data.split(":", 1)[1]
+    if key == "menu":
+        await call.message.answer("🔌 روشن / خاموش کردن محصولات:",
+                                  reply_markup=kb_admin_items())
+    else:
+        if key[0] == "p" and key[1:].isdigit():
+            p = get_product(int(key[1:]))
+            if not p or p["price"] <= 0:
+                await call.answer("اول برای این محصول قیمت بگذارید.",
+                                  show_alert=True)
+                return
+            with closing(db()) as conn:
+                conn.execute("UPDATE products SET active=1-active WHERE id=?",
+                             (p["id"],))
+                conn.commit()
+        else:
+            set_setting("off_items", ",".join(off_items() ^ {key}))
+        await call.message.edit_reply_markup(reply_markup=kb_admin_items())
+    await call.answer()
+
+
 def kb_admin_products():
     rows = []
     for p in all_products():
@@ -2473,8 +2647,11 @@ async def admin_product(call: CallbackQuery, state: FSMContext) -> None:
         await call.answer("⛔", show_alert=True)
         return
     _, action, arg = call.data.split(":")
-    if action == "add":
+    if action in ("add", "addin"):
+        await state.clear()
         await state.set_state(ShopFlow.name)
+        if action == "addin":
+            await state.update_data(preset=arg)
         await call.message.answer("نام محصول را ارسال کنید:")
     elif action == "cat":
         await state.update_data(cat=arg)
@@ -2562,6 +2739,13 @@ async def product_price(message: Message, state: FSMContext) -> None:
         return
     await state.update_data(price=int(text))
     await state.set_state(None)
+    preset = (await state.get_data()).get("preset")
+    if preset:
+        await state.update_data(cat=preset)
+        await message.answer("رنگ دکمه را انتخاب کنید:", reply_markup=ikb(
+            [[btn(label, callback_data=f"prod:color:{k}", style=k)]
+             for k, label in COLORS.items()]))
+        return
     await message.answer("در کدام دسته نمایش داده شود؟", reply_markup=ikb(
         [[btn(label, callback_data=f"prod:cat:{k}", style=STYLE_PRIMARY)]
          for k, label in CATS.items()]))
@@ -2634,6 +2818,7 @@ SETTING_LABELS = {
     "ton_wallet_address": "آدرس کیف پول تون",
     "boost_prices": "قیمت‌های بوست (JSON)",
     "card_number": "شماره کارت",
+    "report_channel": "کانال گزارش خرید (@ یا -100...)",
     "card_holder": "اسم دارنده کارت",
     "referral_percent": "درصد کمیسیون رفرال",
     "support_username": "یوزرنیم پشتیبانی",
@@ -2656,6 +2841,8 @@ def kb_admin_home():
              style=STYLE_PRIMARY)],
         [btn("💰 قیمت‌ها", callback_data="price:list",
              style=STYLE_SUCCESS)],
+        [btn("🔌 روشن/خاموش محصولات", callback_data="itm:menu",
+             style=STYLE_PRIMARY)],
         [btn("📂 دسته‌ها", callback_data="pxa:cats", style=STYLE_SUCCESS),
          btn("📥 صندوق سفارش", callback_data="pxa:box",
              style=STYLE_PRIMARY)],
@@ -3239,6 +3426,12 @@ async def px_buyer_card(message: Message, state: FSMContext, bot: Bot) -> None:
                               data["name"], escape(info), 1, data["price"],
                               info)
     run("INSERT OR REPLACE INTO order_cat VALUES(?,?)", code, c["id"])
+    if c["flow"] == "gift":
+        parts = dict(x.split(": ", 1) for x in data["info"] if ": " in x)
+        set_gift(code, parts.get("متن", ""), parts.get("ناشناس") == "بله")
+        run("UPDATE orders SET recipient=? WHERE code=?",
+            f"{parts.get('گیرنده', '')} | {parts.get('نام', '')} | "
+            f"کارت: {text[:30]}", code)
     if c["flow"] == "miu":
         run("UPDATE orders SET miu=1 WHERE code=?", code)
 
@@ -3253,7 +3446,8 @@ async def px_menu(message: Message, state: FSMContext) -> None:
                              reply_markup=kb_main_reply())
     elif text == BTN_PRICES:
         lines = [f"• {escape(label)}: {fmt(v)} تومان"
-                 for _, label, v in price_items() if v > 0]
+                 for k, label, v in price_items()
+                 if v > 0 and k not in off_items()]
         for i in range(0, len(lines), 40):
             await message.answer("\n".join(lines[i:i + 40]))
     elif text == BTN_OFFERS:
@@ -3380,7 +3574,9 @@ async def px_admin(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
                  ("🎟 استیکر", "sticker"), ("✏️ نام", "name"),
                  ("🔒 قفل/باز", "lock"), ("🗑 حذف", "del")]
         await msg.answer("تنظیمات دسته:", reply_markup=ikb(
-            [[btn(t, callback_data=f"pxa:{a}:{arg}", style=STYLE_PRIMARY)]
+            [[btn("➕ افزودن محصول به این دسته",
+                  callback_data=f"prod:addin:c{arg}", style=STYLE_SUCCESS)]]
+            + [[btn(t, callback_data=f"pxa:{a}:{arg}", style=STYLE_PRIMARY)]
              for t, a in items] + [back_row()]))
     elif act in ("text", "channel", "sticker", "name"):
         await state.set_state(getattr(PX, f"cat_{act}"))
@@ -3553,6 +3749,14 @@ async def main() -> None:
     except Exception:
         bot = Bot(BOT_TOKEN)
     dp = Dispatcher()
+    async def block_off(handler, event, data):
+        if item_key(event.data) in off_items():
+            await event.answer("این محصول فعلاً غیرفعال است.",
+                               show_alert=True)
+            return None
+        return await handler(event, data)
+
+    dp.callback_query.outer_middleware(block_off)
     dp.include_router(px)
     dp.include_router(router)
     # The original bot lists only /start as its command.
