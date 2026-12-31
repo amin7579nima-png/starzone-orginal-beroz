@@ -459,9 +459,26 @@ def setting_int(key: str, default: int = 0) -> int:
         return default
 
 
+def parse_channel(entry: str):
+    """(شناسه برای بررسی، لینک دکمه) از ورودی‌های @name / t.me / -100..|لینک"""
+    target, _, url = entry.strip().partition("|")
+    target, url = target.strip(), url.strip()
+    if "t.me/" in target and "/+" not in target and "joinchat" not in target:
+        target = target.split("t.me/")[1].split("/")[0].split("?")[0]
+    if target and not target.startswith(("@", "-", "http")):
+        target = "@" + target
+    if not url and target.startswith("@"):
+        url = f"https://t.me/{target[1:]}"
+    return target, url
+
+
+def gate_entries() -> list:
+    raw = get_setting("gate_channels", "").replace("،", ",")
+    return [parse_channel(c) for c in raw.split(",") if c.strip()]
+
+
 def gate_channels() -> list:
-    raw = get_setting("gate_channels", "")
-    return [c.strip() for c in raw.split(",") if c.strip()]
+    return [target for target, _ in gate_entries()]
 
 
 def ensure_user(user_id: int, username: str = "", full_name: str = "",
@@ -797,9 +814,11 @@ def kb_main_reply():
 
 def kb_gate():
     rows = []
-    for ch in gate_channels():
-        rows.append([btn(f"📢 عضویت در {ch}", url=f"https://t.me/{ch.lstrip('@')}",
-                         style=STYLE_PRIMARY, emoji_key="channel")])
+    for i, (target, url) in enumerate(gate_entries(), 1):
+        if url.startswith("http"):
+            name = target if target.startswith("@") else f"کانال {i}"
+            rows.append([btn(f"📢 عضویت در {name}", url=url,
+                             style=STYLE_PRIMARY, emoji_key="channel")])
     rows.append([btn("✅ بررسی عضویت", callback_data="gate:check",
                      style=STYLE_SUCCESS, emoji_key="check")])
     return ikb(rows)
@@ -1143,6 +1162,8 @@ async def is_member(bot: Bot, user_id: int, channel: str) -> bool:
     for normal users but never hard-crashes the gate (logged instead)."""
     try:
         member = await bot.get_chat_member(channel, user_id)
+        if member.status == "restricted":
+            return bool(getattr(member, "is_member", False))
         return member.status not in ("left", "kicked")
     except Exception as exc:
         log.warning("getChatMember failed for %s/%s: %s", channel, user_id, exc)
@@ -1166,6 +1187,23 @@ async def send_gate(message: Message) -> None:
 
 async def send_main(message: Message, text: str = WELCOME_TEXT) -> None:
     await message.answer(text, reply_markup=kb_main_reply())
+
+
+async def gate_guard(handler, event, data):
+    """عضویت اجباری روی همه پیام‌ها و دکمه‌ها، نه فقط /start."""
+    message = event if isinstance(event, Message) else event.message
+    user = event.from_user
+    skip = (not user or not message or message.chat.type != "private"
+            or (isinstance(event, Message)
+                and (event.text or "").startswith("/start"))
+            or (isinstance(event, CallbackQuery)
+                and event.data == "gate:check"))
+    if skip or await gate_passed(data["bot"], user.id):
+        return await handler(event, data)
+    if isinstance(event, CallbackQuery):
+        await event.answer()
+    await send_gate(message)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -2957,6 +2995,8 @@ def kb_admin_home():
              style=STYLE_SUCCESS)],
         [btn("🔌 روشن/خاموش محصولات", callback_data="itm:menu",
              style=STYLE_PRIMARY)],
+        [btn("🔒 عضویت اجباری", callback_data="pxa:gate",
+             style=STYLE_SUCCESS)],
         [btn("🎟 استیکر بخش‌ها", callback_data="pxa:stickers",
              style=STYLE_PRIMARY)],
         [btn("📂 دسته‌ها", callback_data="pxa:cats", style=STYLE_SUCCESS),
@@ -3343,6 +3383,7 @@ class PX(StatesGroup):
     wallet = State()
     rules = State()
     section_sticker = State()
+    gate_add = State()
 
 
 def init_px() -> None:
@@ -3544,7 +3585,9 @@ async def px_full_name(message: Message, state: FSMContext, bot: Bot) -> None:
     data = await state.get_data()
     await state.update_data(info=data["info"] + [f"نام: {text[:60]}"])
     await state.set_state(PX.buyer_card)
-    await message.answer("💳 شماره کارت خودتان را ارسال کنید:")
+    miu = pcat(data["cid"])["flow"] == "miu"
+    await message.answer("💳 شماره کارت میویی تون رو ارسال کنید:" if miu
+                         else "💳 شماره کارت خودتان را ارسال کنید:")
 
 
 @px.message(PX.buyer_card, F.text)
@@ -3554,8 +3597,10 @@ async def px_buyer_card(message: Message, state: FSMContext, bot: Bot) -> None:
         return
     data = await state.get_data()
     await state.clear()
-    info = " | ".join(data["info"] + [f"کارت مشتری: {text[:30]}"])
     c = pcat(data["cid"])
+    miu = c["flow"] == "miu"
+    info = " | ".join(data["info"]
+                      + ([] if miu else [f"کارت مشتری: {text[:30]}"]))
     code = await show_invoice(message, message.from_user.id, "custom",
                               data["name"], escape(info), 1, data["price"],
                               info)
@@ -3567,7 +3612,8 @@ async def px_buyer_card(message: Message, state: FSMContext, bot: Bot) -> None:
             f"{parts.get('گیرنده', '')} | {parts.get('نام', '')} | "
             f"کارت: {text[:30]}", code)
     if c["flow"] == "miu":
-        run("UPDATE orders SET miu=1 WHERE code=?", code)
+        run("UPDATE orders SET miu=1, miu_card=? WHERE code=?",
+            text[:40], code)
 
 
 @px.callback_query(F.data.startswith("px:buy:"))
@@ -3775,6 +3821,32 @@ async def px_admin(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
         await state.set_state(PX.section_sticker)
         await state.update_data(section=arg)
         await msg.answer("خود استیکر را بفرستید (برای حذف: ندارم):")
+    elif act in ("gate", "gatetoggle", "gatedel"):
+        entries = gate_entries()
+        if act == "gatetoggle":
+            on = get_setting("gate_enabled", "0") == "1"
+            set_setting("gate_enabled", "0" if on else "1")
+        elif act == "gatedel" and int(arg) < len(entries):
+            entries.pop(int(arg))
+            set_setting("gate_channels",
+                        ",".join(f"{t}|{u}" for t, u in entries))
+        on = get_setting("gate_enabled", "0") == "1"
+        rows = [[btn("✅ روشن" if on else "⛔ خاموش",
+                     callback_data="pxa:gatetoggle",
+                     style=STYLE_SUCCESS if on else STYLE_DANGER)]]
+        rows += [[btn(f"🗑 {t}", callback_data=f"pxa:gatedel:{i}",
+                      style=STYLE_DANGER)]
+                 for i, (t, _) in enumerate(entries)]
+        rows.append([btn("➕ افزودن کانال", callback_data="pxa:gateadd",
+                         style=STYLE_PRIMARY)])
+        await msg.answer("🔒 عضویت اجباری (ادمین‌ها معاف‌اند):",
+                         reply_markup=ikb(rows + [back_row()]))
+    elif act == "gateadd":
+        await state.set_state(PX.gate_add)
+        await msg.answer(
+            "اول ربات را ادمین کانال کنید، بعد بفرستید:\n"
+            "کانال عمومی: @channel\n"
+            "کانال خصوصی: -1001234567890|https://t.me/+xxxx")
     elif act == "box":
         rows = q("SELECT code,title FROM orders WHERE status IN "
                  "('checking','approved') ORDER BY id DESC LIMIT 30")
@@ -3893,6 +3965,35 @@ async def px_section_sticker(message: Message, state: FSMContext) -> None:
     await message.answer("✅ ذخیره شد.", reply_markup=kb_admin_home())
 
 
+@px.message(PX.gate_add, F.text)
+async def px_gate_add(message: Message, state: FSMContext, bot: Bot) -> None:
+    if not is_admin(message.from_user.id):
+        return
+    await state.clear()
+    target, url = parse_channel(message.text)
+    again = ikb([[btn("🔒 عضویت اجباری", callback_data="pxa:gate",
+                      style=STYLE_PRIMARY)]])
+    if not url.startswith("https://") or "," in message.text:
+        return await message.answer(
+            "⚠️ فرمت درست نیست. برای کانال خصوصی: -100...|لینک دعوت",
+            reply_markup=again)
+    try:
+        me = await bot.get_me()
+        member = await bot.get_chat_member(target, me.id)
+        if member.status not in ("administrator", "creator"):
+            raise ValueError("bot is not admin")
+    except Exception as exc:
+        log.warning("gate add failed: %s", exc)
+        return await message.answer(
+            "⚠️ ربات در این کانال ادمین نیست یا آیدی اشتباه است.",
+            reply_markup=again)
+    entries = [e for e in gate_entries() if e[0] != target] + [(target, url)]
+    set_setting("gate_channels", ",".join(f"{t}|{u}" for t, u in entries))
+    set_setting("gate_enabled", "1")
+    await message.answer("✅ کانال اضافه و عضویت اجباری روشن شد.",
+                         reply_markup=again)
+
+
 @px.message(PX.wallet, F.text)
 async def px_wallet(message: Message, state: FSMContext, bot: Bot) -> None:
     await state.clear()
@@ -3945,6 +4046,8 @@ async def main() -> None:
             return None
         return await handler(event, data)
 
+    dp.message.outer_middleware(gate_guard)
+    dp.callback_query.outer_middleware(gate_guard)
     dp.callback_query.outer_middleware(block_off)
     dp.include_router(px)
     dp.include_router(router)
