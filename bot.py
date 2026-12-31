@@ -55,6 +55,7 @@ import time
 from contextlib import closing
 from html import escape
 
+from aiogram.exceptions import TelegramMigrateToChat
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
@@ -94,11 +95,12 @@ _load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 ADMIN_IDS = {
     int(x) for x in os.environ.get(
-        "ADMIN_IDS", "8534895292,8839933177").replace(";", ",").split(",")
+        "ADMIN_IDS", "").replace(";", ",").replace("،", ",").split(",")
     if x.strip().lstrip("-").isdigit()
 }
-DB_PATH = os.environ.get("DB_PATH", os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "bot.db"))
+DB_PATH = os.environ.get("DB_PATH") or os.path.join(
+    os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")
+    or os.path.dirname(os.path.abspath(__file__)), "bot.db")
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -426,6 +428,9 @@ def init_db() -> None:
                          "NOT NULL DEFAULT ''")
         ocols = {r["name"] for r in
                  conn.execute("PRAGMA table_info(orders)")}
+        if "discounted" not in ocols:
+            conn.execute("ALTER TABLE orders ADD COLUMN discounted INTEGER "
+                         "NOT NULL DEFAULT 0")
         for col in ("gift_text", "gift_hidden"):
             if col not in ocols:
                 conn.execute(f"ALTER TABLE orders ADD COLUMN {col} TEXT "
@@ -1217,6 +1222,39 @@ async def group_guard(handler, event, data):
         event.model_copy(update={"text": text}).as_(data["bot"]), data)
 
 
+async def reset_guard(handler, event, data):
+    """دکمه‌های منو و دستورها فرم نیمه‌کاره را لغو می‌کنند؛ مسدودها رد می‌شوند."""
+    user = event.from_user
+    if user and not is_admin(user.id):
+        row = get_user(user.id)
+        if row and row["banned"]:
+            return None
+    state = data.get("state")
+    if state and isinstance(event, Message):
+        text = event.text or ""
+        current = data.get("raw_state") or ""
+        receipt = (event.photo and "sticker" not in current
+                   and "gate_add" not in current)
+        if text.startswith("/") or text in MAIN_MENU_BUTTONS or receipt:
+            await state.clear()
+            data["raw_state"] = None
+    return await handler(event, data)
+
+
+async def on_error(event) -> bool:
+    log.error("update failed: %s", event.exception, exc_info=event.exception)
+    update = event.update
+    try:
+        if update.callback_query:
+            await update.callback_query.answer(
+                "⚠️ خطایی رخ داد، دوباره تلاش کنید.", show_alert=True)
+        elif update.message and update.message.chat.type == "private":
+            await update.message.answer("⚠️ خطایی رخ داد، دوباره تلاش کنید.")
+    except Exception:
+        pass
+    return True
+
+
 async def gate_guard(handler, event, data):
     """عضویت اجباری روی همه پیام‌ها و دکمه‌ها، نه فقط /start."""
     message = event if isinstance(event, Message) else event.message
@@ -1328,6 +1366,8 @@ async def show_invoice(message: Message, user_id: int, kind: str,
                        title: str, detail: str, amount: int, price: int,
                        recipient: str) -> str:
     user = get_user(user_id) or ensure_user(user_id)
+    if recipient:
+        detail = detail.replace(recipient, escape(recipient))
     code = create_order(user_id, kind, title, amount, price, recipient)
     await message.answer(
         invoice_text(title, detail, price, user["balance"], code),
@@ -1496,6 +1536,36 @@ async def post_report(bot: Bot, order: dict) -> None:
         log.warning("report channel failed: %s", exc)
 
 
+def daily_left(user_id: int) -> int:
+    """مانده سقف افزایش موجودی امروز (به وقت تهران)."""
+    user = get_user(user_id) or ensure_user(user_id)
+    if user["level"] < 1:
+        return 0
+    cap = LEVELS.get(user["level"], LEVELS[max(LEVELS)])[0]
+    midnight = (int(time.time()) + 12600) // 86400 * 86400 - 12600
+    with closing(db()) as conn:
+        used = conn.execute(
+            "SELECT COALESCE(SUM(price),0) s FROM orders WHERE user_id=? "
+            "AND kind='topup' AND created_at>=? AND status IN "
+            "('checking','approved','delivered')",
+            (user_id, midnight)).fetchone()["s"]
+    return max(cap - used, 0)
+
+
+async def over_limit(message: Message, user_id: int, amount: int) -> bool:
+    user = get_user(user_id) or ensure_user(user_id)
+    if user["level"] < 1:
+        await message.answer(KYC_BLOCK_TEXT, reply_markup=kb_kyc_block())
+        return True
+    left = daily_left(user_id)
+    if amount > left:
+        await message.answer(
+            f"⛔ این مبلغ از سقف روزانه سطح {user['level']} بیشتر است.\n"
+            f"💰 مانده امروز: {fmt(left)} تومان")
+        return True
+    return False
+
+
 def admin_text(order: dict) -> str:
     method = {"wallet": "کیف پول", "crypto": "TON"}.get(order["paid_by"],
                                                        "کارت به کارت")
@@ -1564,6 +1634,11 @@ async def pay_card(call: CallbackQuery, state: FSMContext) -> None:
         await state.set_state(ShopFlow.miu_card)
         await state.update_data(miu_code=code)
         await call.message.answer("💳 شماره کارت میویی خود را ارسال کنید:")
+        await call.answer()
+        return
+    if order["kind"] == "topup" and await over_limit(
+            call.message, call.from_user.id, order["price"]):
+        move_order(code, ("awaiting_receipt",), "pending")
         await call.answer()
         return
     exact = order["pay_amount"] or order["price"] + random.randint(1, 999)
@@ -1662,6 +1737,10 @@ async def pay_wallet(call: CallbackQuery, bot: Bot) -> None:
     if not order or order["user_id"] != call.from_user.id:
         await call.answer("❌ سفارش یافت نشد.", show_alert=True)
         return
+    if time.time() - order["created_at"] > 900:
+        await call.answer("❌ مهلت ۱۵ دقیقه‌ای این پیش‌فاکتور تمام شده است.",
+                          show_alert=True)
+        return
     if get_user(call.from_user.id)["balance"] < order["price"]:
         await call.answer("❌ موجودی کیف پول کافی نیست.", show_alert=True)
         return
@@ -1696,21 +1775,26 @@ async def pay_discount_apply(message: Message, state: FSMContext) -> None:
     await state.clear()
     order = get_order(data.get("invoice_code", ""))
     percent = discount_percent(message.text or "")
-    if not order or order["status"] != "pending":
+    if (not order or order["status"] != "pending"
+            or order["user_id"] != message.from_user.id):
         await message.answer("❌ سفارش یافت نشد.")
+        return
+    if order["discounted"]:
+        await message.answer("❌ روی این سفارش قبلاً کد تخفیف اعمال شده است.")
         return
     if percent is None:
         await message.answer("❌ کد تخفیف معتبر نیست.")
         return
     new_price = order["price"] - int(order["price"] * percent / 100)
     with closing(db()) as conn:
-        conn.execute("UPDATE orders SET price=? WHERE code=?",
+        conn.execute("UPDATE orders SET price=?, discounted=1 "
+                     "WHERE code=?",
                      (new_price, order["code"]))
         conn.commit()
     user = get_user(message.from_user.id)
     await message.answer(
         f"✅ کد تخفیف {percent}٪ اعمال شد.\n\n" +
-        invoice_text(order["title"], f"👤 گیرنده: {order['recipient'] or '—'}",
+        invoice_text(order["title"], f"👤 گیرنده: {escape(order['recipient'] or '—')}",
                      new_price, user["balance"], order["code"]),
         reply_markup=kb_invoice(order["code"], user["balance"], new_price))
 
@@ -2159,6 +2243,9 @@ async def wallet_rial(call: CallbackQuery, state: FSMContext) -> None:
         await call.answer("اول مبلغ افزایش موجودی را وارد کنید.",
                           show_alert=True)
         return
+    if await over_limit(call.message, call.from_user.id, amount):
+        await call.answer()
+        return
     code = create_order(call.from_user.id, "topup", "افزایش موجودی کیف پول",
                         amount, amount)
     await state.clear()
@@ -2179,6 +2266,9 @@ async def wallet_crypto(call: CallbackQuery, state: FSMContext) -> None:
                           else "اول مبلغ افزایش موجودی را وارد کنید.",
                           show_alert=True)
         return
+    if await over_limit(call.message, call.from_user.id, amount):
+        await call.answer()
+        return
     ton = amount / setting_int("ton_wallet_price", 328500)
     await call.message.answer(
         "🪙 شارژ با ارز دیجیتال\n\n"
@@ -2197,6 +2287,8 @@ async def wallet_crypto_hash(message: Message, state: FSMContext,
     await state.clear()
     if text in MAIN_MENU_BUTTONS:
         await route_main_menu(message, state, bot)
+        return
+    if await over_limit(message, message.from_user.id, amount or 0):
         return
     code = create_order(message.from_user.id, "topup",
                         "افزایش موجودی (TON)", amount, amount,
@@ -2427,7 +2519,7 @@ async def support_direct_msg(message: Message, state: FSMContext,
             await bot.send_message(
                 admin_id,
                 f"✉️ پیام پشتیبانی جدید از {message.from_user.id} "
-                f"(@{message.from_user.username or '—'}):\n\n{message.text}")
+                f"(@{message.from_user.username or '—'}):\n\n{escape(message.text or '[پیام غیرمتنی]')}")
         except Exception:
             pass
     await message.answer("✅ پیام شما برای پشتیبانی ارسال شد. به‌زودی پاسخ "
@@ -2629,7 +2721,8 @@ def save_price(key: str, value: int) -> None:
         set_setting("boost_prices", json.dumps(data))
     elif kind == "p":
         with closing(db()) as conn:
-            conn.execute("UPDATE products SET price=?, active=1 WHERE id=?",
+            conn.execute("UPDATE products SET active=CASE WHEN price<=0 THEN 1 "
+                         "ELSE active END, price=? WHERE id=?",
                          (value, int(rest)))
             conn.commit()
 
@@ -3089,7 +3182,7 @@ async def admin_stats(call: CallbackQuery) -> None:
         ).fetchone()["c"]
         revenue = conn.execute(
             "SELECT COALESCE(SUM(price),0) s FROM orders "
-            "WHERE status='delivered'").fetchone()["s"]
+            "WHERE status='delivered' AND kind<>'topup'").fetchone()["s"]
         tickets = conn.execute("SELECT COUNT(*) c FROM tickets").fetchone()["c"]
     await call.message.answer(
         f"📊 آمار ربات\n\n👥 کاربران: {users}\n🧾 سفارش‌ها: {orders}\n"
@@ -3193,6 +3286,8 @@ async def admin_user_detail(call: CallbackQuery, state: FSMContext) -> None:
              style=STYLE_SUCCESS),
          btn("⛔ بن / آنبن" if not user["banned"] else "✅ آنبن",
              callback_data="admin:ban", style=STYLE_DANGER)],
+        [btn(f"سطح {n}", callback_data=f"lvl:{uid}:{n}",
+             style=STYLE_PRIMARY) for n in (0, 1, 2, 3)],
         [btn("🔙 بازگشت", callback_data="admin:users:0",
              style=STYLE_DANGER)],
     ])
@@ -3202,6 +3297,23 @@ async def admin_user_detail(call: CallbackQuery, state: FSMContext) -> None:
         f"وضعیت: {'مسدود ⛔' if user['banned'] else 'فعال ✅'}",
         reply_markup=kb)
     await call.answer()
+
+
+@router.callback_query(F.data.startswith("lvl:"))
+async def admin_level(call: CallbackQuery, bot: Bot) -> None:
+    if not is_admin(call.from_user.id):
+        await call.answer("⛔", show_alert=True)
+        return
+    _, uid, level = call.data.split(":")
+    with closing(db()) as conn:
+        conn.execute("UPDATE users SET level=? WHERE user_id=?",
+                     (int(level), int(uid)))
+        conn.commit()
+    try:
+        await bot.send_message(int(uid), f"🏅 سطح کاربری شما: {level}")
+    except Exception:
+        pass
+    await call.answer(f"سطح کاربر {level} شد.", show_alert=True)
 
 
 @router.callback_query(F.data == "admin:ban")
@@ -3243,6 +3355,11 @@ async def admin_adjbal_value(message: Message, state: FSMContext) -> None:
         delta = int((message.text or "").strip().replace(",", ""))
     except ValueError:
         await message.answer("❌ مبلغ معتبر نیست.")
+        return
+    target = get_user(data["target_user"])
+    if not target or target["balance"] + delta < 0:
+        await message.answer("❌ موجودی کاربر کافی نیست.",
+                             reply_markup=kb_admin_home())
         return
     new_bal = change_balance(data["target_user"], delta)
     await message.answer(f"✅ موجودی جدید کاربر: {fmt(new_bal)} تومان",
@@ -3343,7 +3460,7 @@ async def admin_broadcast_send(message: Message, state: FSMContext,
     ok = fail = 0
     for r in rows:
         try:
-            await bot.send_message(r["user_id"], message.text or "")
+            await message.copy_to(r["user_id"])
             ok += 1
         except Exception:
             fail += 1
@@ -3681,24 +3798,38 @@ async def hard_ban(message: Message, bot: Bot) -> None:
     if target.id == bot.id or is_admin(target.id):
         return await message.reply("⛔ ادمین‌ها و خود ربات بن نمی‌شوند.")
     unban = "بن" != message.text.split()[-1] and message.text != "هاردبن"
-    done = failed = 0
+    done, errors = 0, []
     for row in q("SELECT chat_id FROM bgroups"):
+        cid = row["chat_id"]
         try:
-            if unban:
-                await bot.unban_chat_member(row["chat_id"], target.id,
-                                            only_if_banned=True)
-            else:
-                await bot.ban_chat_member(row["chat_id"], target.id)
+            for _ in range(2):
+                try:
+                    if unban:
+                        await bot.unban_chat_member(cid, target.id,
+                                                    only_if_banned=True)
+                    else:
+                        await bot.ban_chat_member(cid, target.id)
+                    break
+                except TelegramMigrateToChat as exc:
+                    # گروه به سوپرگروه تبدیل شده و آیدی‌اش عوض شده
+                    run("DELETE FROM bgroups WHERE chat_id=?", cid)
+                    cid = exc.migrate_to_chat_id
+                    run("INSERT OR IGNORE INTO bgroups VALUES(?)", cid)
             done += 1
         except Exception as exc:
-            log.warning("hard ban %s failed: %s", row["chat_id"], exc)
-            failed += 1
+            log.warning("hard ban %s failed: %s", cid, exc)
+            try:
+                name = (await bot.get_chat(cid)).title
+            except Exception:
+                name = str(cid)
+            reason = getattr(exc, "message", str(exc))
+            errors.append(f"• {escape(str(name))}: {escape(reason[:120])}")
         await asyncio.sleep(0.05)
     word = "رفع مسدودیت" if unban else "مسدود"
     await message.reply(
         f"🔨 کاربر {target.id} در {done} گروه {word} شد."
-        + (f"\n⚠️ {failed} گروه ناموفق (ربات ادمین با دسترسی مسدودسازی "
-           "نیست)." if failed else ""))
+        + (f"\n⚠️ {len(errors)} گروه ناموفق:\n" + "\n".join(errors[:15])
+           if errors else ""))
 
 
 # ---------- دکمه‌های منو ----------
@@ -3860,8 +3991,6 @@ async def px_admin(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
         await msg.answer("متن دسته را بفرستید (یا: ندارم):")
     elif act == "lock":
         run("UPDATE pcats SET locked=1-locked WHERE id=?", int(arg))
-        run("UPDATE products SET active=1-(SELECT locked FROM pcats WHERE "
-            "id=?) WHERE cat=? AND price>0", int(arg), f"c{arg}")
         await msg.answer("✅ انجام شد.")
     elif act == "del":
         run("DELETE FROM pcats WHERE id=?", int(arg))
@@ -3916,7 +4045,8 @@ async def px_admin(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
         await msg.answer(
             "اول ربات را ادمین کانال کنید، بعد بفرستید:\n"
             "کانال عمومی: @channel\n"
-            "کانال خصوصی: -1001234567890|https://t.me/+xxxx")
+            "کانال خصوصی: یک پست آن را فوروارد کنید\n"
+            "گروه: داخل خود گروه بنویسید .عضویت اجباری")
     elif act == "box":
         rows = q("SELECT code,title FROM orders WHERE status IN "
                  "('checking','approved') ORDER BY id DESC LIMIT 30")
@@ -4035,32 +4165,68 @@ async def px_section_sticker(message: Message, state: FSMContext) -> None:
     await message.answer("✅ ذخیره شد.", reply_markup=kb_admin_home())
 
 
-@px.message(PX.gate_add, F.text)
+def gate_error(exc: Exception) -> str:
+    reason = getattr(exc, "message", str(exc))
+    return ("⚠️ اضافه نشد.\nدلیل تلگرام: " + escape(reason[:200])
+            + "\n\nربات باید ادمین باشد (با دسترسی دعوت با لینک).")
+
+
+async def add_gate(bot: Bot, target: str, url: str = "") -> str:
+    chat = await bot.get_chat(target)
+    me = await bot.get_me()
+    member = await bot.get_chat_member(chat.id, me.id)
+    if member.status not in ("administrator", "creator"):
+        raise ValueError(f"وضعیت ربات در این چت: {member.status}")
+    target = f"@{chat.username}" if chat.username else str(chat.id)
+    if chat.username:
+        url = f"https://t.me/{chat.username}"
+    elif not url.startswith("https://"):
+        url = chat.invite_link or (
+            await bot.create_chat_invite_link(chat.id)).invite_link
+    entries = [e for e in gate_entries() if e[0] != target] + [(target, url)]
+    set_setting("gate_channels", ",".join(f"{t}|{u}" for t, u in entries))
+    set_setting("gate_enabled", "1")
+    return chat.title or target
+
+
+@px.message(F.chat.type.in_({"group", "supergroup"}),
+            F.text == "عضویت اجباری")
+async def gate_from_group(message: Message, bot: Bot) -> None:
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        title = await add_gate(bot, str(message.chat.id))
+    except Exception as exc:
+        log.warning("gate from group failed: %s", exc)
+        return await message.reply(gate_error(exc))
+    await message.reply(f"✅ عضویت اجباری برای «{escape(title)}» روشن شد.")
+
+
+@px.message(PX.gate_add)
 async def px_gate_add(message: Message, state: FSMContext, bot: Bot) -> None:
     if not is_admin(message.from_user.id):
         return
     await state.clear()
-    target, url = parse_channel(message.text)
     again = ikb([[btn("🔒 عضویت اجباری", callback_data="pxa:gate",
                       style=STYLE_PRIMARY)]])
-    if not url.startswith("https://") or "," in message.text:
-        return await message.answer(
-            "⚠️ فرمت درست نیست. برای کانال خصوصی: -100...|لینک دعوت",
-            reply_markup=again)
+    origin = getattr(message, "forward_origin", None)
+    chat = getattr(origin, "chat", None)
+    if chat:  # پست فوروارد‌شده از کانال
+        target, url = str(chat.id), ""
+    else:
+        text = (message.text or "").strip()
+        target, url = parse_channel(text)
+        if not text or "," in text or target.startswith("http"):
+            return await message.answer(
+                "⚠️ لینک دعوت خصوصی به تنهایی کافی نیست. آیدی @ یا -100... "
+                "بفرستید، یا یک پست کانال را فوروارد کنید. برای گروه، داخل "
+                "خود گروه بنویسید: .عضویت اجباری", reply_markup=again)
     try:
-        me = await bot.get_me()
-        member = await bot.get_chat_member(target, me.id)
-        if member.status not in ("administrator", "creator"):
-            raise ValueError("bot is not admin")
+        await add_gate(bot, target, url)
     except Exception as exc:
         log.warning("gate add failed: %s", exc)
-        return await message.answer(
-            "⚠️ ربات در این کانال ادمین نیست یا آیدی اشتباه است.",
-            reply_markup=again)
-    entries = [e for e in gate_entries() if e[0] != target] + [(target, url)]
-    set_setting("gate_channels", ",".join(f"{t}|{u}" for t, u in entries))
-    set_setting("gate_enabled", "1")
-    await message.answer("✅ کانال اضافه و عضویت اجباری روشن شد.",
+        return await message.answer(gate_error(exc), reply_markup=again)
+    await message.answer("✅ اضافه و عضویت اجباری روشن شد.",
                          reply_markup=again)
 
 
@@ -4118,6 +4284,9 @@ async def main() -> None:
 
     dp.message.outer_middleware(group_guard)
     dp.callback_query.outer_middleware(group_guard)
+    dp.message.outer_middleware(reset_guard)
+    dp.callback_query.outer_middleware(reset_guard)
+    dp.errors.register(on_error)
     dp.message.outer_middleware(gate_guard)
     dp.callback_query.outer_middleware(gate_guard)
     dp.callback_query.outer_middleware(block_off)
@@ -4130,6 +4299,8 @@ async def main() -> None:
                                               description="شروع")])
     except Exception as exc:
         log.warning("set_my_commands failed: %s", exc)
+    if not ADMIN_IDS:
+        log.warning("ADMIN_IDS is empty: no admin and no notifications!")
     log.info("Starzone replica polling started (admins: %s)", ADMIN_IDS)
     await dp.start_polling(bot)
 
