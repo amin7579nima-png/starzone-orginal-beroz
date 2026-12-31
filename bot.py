@@ -62,6 +62,7 @@ from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
+    ChatMemberUpdated,
     CopyTextButton,
     CallbackQuery,
     InlineKeyboardButton,
@@ -1195,6 +1196,8 @@ async def group_guard(handler, event, data):
     message = event if is_msg else event.message
     if not message or message.chat.type not in ("group", "supergroup"):
         return await handler(event, data)
+    # گروه‌هایی که ربات در آن‌هاست برای «هارد بن» ثبت می‌شوند
+    run("INSERT OR IGNORE INTO bgroups VALUES(?)", message.chat.id)
     user = event.from_user
     if not user or not is_admin(user.id):
         if not is_msg:
@@ -3421,6 +3424,7 @@ def init_px() -> None:
                 locked INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS order_link(
                 code TEXT PRIMARY KEY, link TEXT);
+            CREATE TABLE IF NOT EXISTS bgroups(chat_id INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS raffle_winners(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
                 at INTEGER);
@@ -3654,6 +3658,47 @@ async def px_buy(call: CallbackQuery, state: FSMContext) -> None:
     run("INSERT OR REPLACE INTO order_link VALUES(?,?)", code, p["link"])
     run("INSERT OR REPLACE INTO order_cat VALUES(?,?)", code, int(p["cat"][1:]))
     await call.answer()
+
+
+# ---------- گروه‌ها و هارد بن ----------
+@px.my_chat_member(F.chat.type.in_({"group", "supergroup"}))
+async def track_group(event: ChatMemberUpdated) -> None:
+    if event.new_chat_member.status in ("left", "kicked"):
+        run("DELETE FROM bgroups WHERE chat_id=?", event.chat.id)
+    else:
+        run("INSERT OR IGNORE INTO bgroups VALUES(?)", event.chat.id)
+
+
+@px.message(F.chat.type.in_({"group", "supergroup"}),
+            F.text.in_({"هارد بن", "هاردبن", "هارد آنبن", "هارد انبن"}))
+async def hard_ban(message: Message, bot: Bot) -> None:
+    if not is_admin(message.from_user.id):
+        return
+    reply = message.reply_to_message
+    target = reply.from_user if reply else None
+    if not target or reply.sender_chat:
+        return await message.reply("روی پیام کاربر موردنظر ریپلای کنید.")
+    if target.id == bot.id or is_admin(target.id):
+        return await message.reply("⛔ ادمین‌ها و خود ربات بن نمی‌شوند.")
+    unban = "بن" != message.text.split()[-1] and message.text != "هاردبن"
+    done = failed = 0
+    for row in q("SELECT chat_id FROM bgroups"):
+        try:
+            if unban:
+                await bot.unban_chat_member(row["chat_id"], target.id,
+                                            only_if_banned=True)
+            else:
+                await bot.ban_chat_member(row["chat_id"], target.id)
+            done += 1
+        except Exception as exc:
+            log.warning("hard ban %s failed: %s", row["chat_id"], exc)
+            failed += 1
+        await asyncio.sleep(0.05)
+    word = "رفع مسدودیت" if unban else "مسدود"
+    await message.reply(
+        f"🔨 کاربر {target.id} در {done} گروه {word} شد."
+        + (f"\n⚠️ {failed} گروه ناموفق (ربات ادمین با دسترسی مسدودسازی "
+           "نیست)." if failed else ""))
 
 
 # ---------- دکمه‌های منو ----------
