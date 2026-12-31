@@ -1189,6 +1189,31 @@ async def send_main(message: Message, text: str = WELCOME_TEXT) -> None:
     await message.answer(text, reply_markup=kb_main_reply())
 
 
+async def group_guard(handler, event, data):
+    """در گروه: سکوت کامل، مگر پیام ادمین که با نقطه شروع شود."""
+    is_msg = isinstance(event, Message)
+    message = event if is_msg else event.message
+    if not message or message.chat.type not in ("group", "supergroup"):
+        return await handler(event, data)
+    user = event.from_user
+    if not user or not is_admin(user.id):
+        if not is_msg:
+            await event.answer()
+        return None
+    if not is_msg:
+        return await handler(event, data)
+    text = (event.text or "").strip()
+    if not text.startswith("."):
+        return None
+    text = text[1:].strip()
+    if text in ("admin", "پنل"):
+        text = "/admin"
+    if not text:
+        return None
+    return await handler(
+        event.model_copy(update={"text": text}).as_(data["bot"]), data)
+
+
 async def gate_guard(handler, event, data):
     """عضویت اجباری روی همه پیام‌ها و دکمه‌ها، نه فقط /start."""
     message = event if isinstance(event, Message) else event.message
@@ -4046,6 +4071,8 @@ async def main() -> None:
             return None
         return await handler(event, data)
 
+    dp.message.outer_middleware(group_guard)
+    dp.callback_query.outer_middleware(group_guard)
     dp.message.outer_middleware(gate_guard)
     dp.callback_query.outer_middleware(gate_guard)
     dp.callback_query.outer_middleware(block_off)
